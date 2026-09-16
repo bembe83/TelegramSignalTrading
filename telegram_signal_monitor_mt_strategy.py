@@ -405,7 +405,11 @@ def init_db():
 
 
 def save_message_to_db(msg_id, message_text, action=None, full_message=None):
-    """Save a processed message to the database."""
+    """Save one MT4 command ID to the database.
+
+    msg_id must be the same ID written inside the JSON sent to MT4. This is
+    important because the MT4 output/ticket updater matches records by msg_id.
+    """
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     timestamp = datetime.now().isoformat(sep=" ", timespec="seconds")
@@ -416,6 +420,56 @@ def save_message_to_db(msg_id, message_text, action=None, full_message=None):
     )
     conn.commit()
     conn.close()
+
+
+def save_commands_to_db(commands, message_text, fallback_action=None, full_message=None):
+    """Save one DB row for every JSON command emitted to MT4.
+
+    A split CREATE therefore stores <telegram_id>_tp1 and <telegram_id>_tp2,
+    exactly matching the msg_id values used by the corresponding MT4 JSONs.
+    Legacy/single commands still store one row.
+    """
+    for command_id, command in commands:
+        command_action = command.get("action", fallback_action)
+        save_message_to_db(
+            str(command_id), message_text, command_action, full_message
+        )
+    print(
+        f"[DB] Stored {len(commands)} emitted command row(s): "
+        + ", ".join(str(command_id) for command_id, _ in commands)
+    )
+
+
+def is_message_processed(msg_id):
+    """Return True if this Telegram message was already emitted/stored.
+
+    For split strategy CREATEs there is intentionally no parent DB row: both
+    child command IDs must already exist and be marked processed. This keeps
+    DB msg_id aligned with the IDs MT4 actually receives while retaining
+    duplicate protection after reconnect/restart.
+    """
+    msg_id = str(msg_id)
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+
+    c.execute("SELECT processed FROM messages WHERE msg_id = ?", (msg_id,))
+    exact = c.fetchone()
+    if exact and exact[0]:
+        conn.close()
+        return True
+
+    c.execute(
+        "SELECT msg_id, processed FROM messages WHERE msg_id IN (?, ?)",
+        (f"{msg_id}_tp1", f"{msg_id}_tp2"),
+    )
+    rows = c.fetchall()
+    conn.close()
+
+    processed_children = {row[0] for row in rows if row[1]}
+    return (
+        f"{msg_id}_tp1" in processed_children
+        and f"{msg_id}_tp2" in processed_children
+    )
 
 
 def parse_message_ids(input_str):
@@ -787,13 +841,7 @@ async def process_message(client, msg_id):
         print(f"\nProcessing message ID: {msg_id}")
         print(f"Message text: {cleaned_text}")
 
-        conn = sqlite3.connect(DB_PATH)
-        c = conn.cursor()
-        c.execute("SELECT processed FROM messages WHERE msg_id = ?", (str(msg_id),))
-        result = c.fetchone()
-        conn.close()
-
-        if result and result[0]:
+        if is_message_processed(msg_id):
             print(f"Message {msg_id} already processed, skipping.")
             return
 
@@ -803,7 +851,7 @@ async def process_message(client, msg_id):
             return
 
         commands = emit_order_files(order_data, str(msg_id))
-        save_message_to_db(str(msg_id), cleaned_text, order_data["action"], cleaned_text)
+        save_commands_to_db(commands, cleaned_text, order_data["action"], cleaned_text)
         print(f"Successfully processed signal into {len(commands)} command(s): {commands}")
     except Exception as exc:
         print(f"Error processing message {msg_id}: {exc}")
@@ -871,13 +919,7 @@ async def main():
         prefix = "Recovered" if recovered else "New"
         print(f"{prefix} message received: {msg_id}")
 
-        conn = sqlite3.connect(DB_PATH)
-        c = conn.cursor()
-        c.execute("SELECT processed FROM messages WHERE msg_id = ?", (msg_id,))
-        result = c.fetchone()
-        conn.close()
-
-        if result and result[0]:
+        if is_message_processed(msg_id):
             print(f"Message {msg_id} already processed, skipping.")
             return
 
@@ -887,7 +929,7 @@ async def main():
             return
 
         commands = emit_order_files(order_data, msg_id)
-        save_message_to_db(msg_id, cleaned_text, order_data["action"], cleaned_text)
+        save_commands_to_db(commands, cleaned_text, order_data["action"], cleaned_text)
         print(f"Processed signal into {len(commands)} command(s): {commands}")
 
     @client.on(events.NewMessage)
