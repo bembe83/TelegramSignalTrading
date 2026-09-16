@@ -1,0 +1,5 @@
+npx dukascopy-node -i xauusd -from 2026-09-01 -to 2026-09-20 -p bid -t m1 -f csv -dir ./download
+npx dukascopy-node -i xauusd -from 2026-09-01 -to 2026-09-20 -p ask -t m1 -f csv -dir ./download
+npx dukascopy-node -i btcusd -from 2026-09-01 -to 2026-09-20 -p bid -t m1 -f csv -dir ./download
+npx dukascopy-node -i btcusd -from 2026-09-01 -to 2026-09-20 -p ask -t m1 -f csv -dir ./download
+

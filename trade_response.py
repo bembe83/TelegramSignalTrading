@@ -41,7 +41,7 @@ def read_config_section(config_file):
         key = key.strip()
         value = value.strip()
         if value and value[0] not in ("'", '"'):
-            value = re.split(r'\s(?=[#;])', value, 1)[0].strip()
+            value = re.split(r'\s(?=[#;])', value, maxsplit=1)[0].strip()
         section[key] = value
     return section
 

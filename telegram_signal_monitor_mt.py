@@ -25,6 +25,7 @@ CHAT_CONFIG = None
 CHANNEL_USERNAME = None
 CHANNEL_ID = None
 CHAT_ENTITY = None
+MSG_ID_POSTFIX = ""
 SIGNAL_PATTERNS = None
 DB_SOURCE = None
 BROKER = None
@@ -167,7 +168,7 @@ def _parse_group_indexes(raw, default):
 
 def load_chat_config(config_file):
     """Load chat-specific configuration from INI file."""
-    global CHANNEL_USERNAME, CHANNEL_ID, SIGNAL_PATTERNS, DB_SOURCE, CHAT_CONFIG
+    global CHANNEL_USERNAME, CHANNEL_ID, SIGNAL_PATTERNS, DB_SOURCE, CHAT_CONFIG, MSG_ID_POSTFIX
     global BROKER, SYMBOL_POSTFIX, TRADING_PLATFORM
     global TERMINAL_INPUT_FOLDER, TERMINAL_OUTPUT_FOLDER, DEFAULT_VOLUME
     global DIRECTION_GROUP, SYMBOL_GROUP, PRICE_GROUP
@@ -185,6 +186,7 @@ def load_chat_config(config_file):
         DB_SOURCE = section.get("DB_SOURCE", "Unknown")
         BROKER = section.get("BROKER", "Unknown")
         SYMBOL_POSTFIX = section.get("SYMBOL_POSTFIX", "")
+        MSG_ID_POSTFIX = section.get("MSG_ID_POSTFIX", "")
         DEFAULT_VOLUME = float(section.get("DEFAULT_VOLUME", 0.1))
 
         platform_from_config = (
@@ -234,6 +236,7 @@ def load_chat_config(config_file):
         print(f"Database source: {DB_SOURCE}")
         print(f"Broker: {BROKER}")
         print(f"Trading platform: {TRADING_PLATFORM}")
+        print(f"Message ID postfix: {MSG_ID_POSTFIX}")
         print(f"Symbol postfix: {SYMBOL_POSTFIX}")
         print(f"Default volume: {DEFAULT_VOLUME}")
         print(f"Direction group: {DIRECTION_GROUP}")
@@ -386,13 +389,45 @@ def _pick_group(match, indexes):
     return None
 
 
-def parse_signal_message(message_text):
-    """Parse CREATE market/pending signals from configured regex patterns."""
+def extract_linked_message_id(message):
+    """Return the replied-to message ID, or a Telegram message-link target."""
+    reply_id = getattr(message, "reply_to_msg_id", None)
+    if reply_id is None:
+        reply_id = getattr(getattr(message, "reply_to", None), "reply_to_msg_id", None)
+    if reply_id is not None:
+        return str(reply_id) + MSG_ID_POSTFIX
+
+    links = [getattr(entity, "url", "") or "" for entity in (getattr(message, "entities", None) or [])]
+    links.append(message.text or "")
+    for link in links:
+        match = re.search(
+            r"https?://(?:t\.me|telegram\.me)/(?:c/\d+|[A-Za-z][A-Za-z0-9_]+)/([0-9]+)(?=[/?#\s]|$)",
+            link,
+            re.IGNORECASE,
+        )
+        if match:
+            return match.group(1) + MSG_ID_POSTFIX
+    return None
+
+
+def parse_signal_message(message_text, linked_msg_id=None):
+    """Parse CREATE signals and configured break-even updates."""
     default_patterns = {
         "create_market": r"(BUY|SELL)\s+([A-Z0-9._/-]+)(?:\s+@?\s*([\d.]+))?\s+SL[:\s]+([\d.]+)\s+TP[:\s]+([\d.]+)",
     }
 
     configured_patterns = SIGNAL_PATTERNS or {}
+    update_pattern = configured_patterns.get("update_to_be")
+    if update_pattern and re.search(update_pattern, message_text, re.IGNORECASE):
+        if not linked_msg_id:
+            print("Ignoring SL_TO_BE update without a linked message ID")
+            return None
+        return {
+            "action": "SL_TO_BE",
+            "linked_msg_id": linked_msg_id,
+            "broker": BROKER,
+        }
+
     patterns = [configured_patterns.get("create_market", default_patterns["create_market"])]
 
     pending_pattern = configured_patterns.get("create_pending")
@@ -422,7 +457,7 @@ def parse_signal_message(message_text):
         sl = float(raw_sl) if raw_sl else 0.0
         tp = float(raw_tp) if raw_tp else 0.0
 
-        return {
+        order_data = {
             "action": "CREATE",
             "symbol": resolve_symbol(raw_symbol),
             "type": order_type,
@@ -433,6 +468,9 @@ def parse_signal_message(message_text):
             "tp": tp,
             "broker": BROKER,
         }
+        if linked_msg_id is not None:
+            order_data["linked_msg_id"] = linked_msg_id
+        return order_data
 
     return None
 
@@ -487,6 +525,7 @@ async def process_message(client, msg_id):
             print(f"Message {msg_id} not found")
             return
 
+        msg_id = str(message.id) + MSG_ID_POSTFIX
         cleaned_text = sanitize_message_text(message.text or "")
 
         print(f"\nProcessing message ID: {msg_id}")
@@ -502,9 +541,9 @@ async def process_message(client, msg_id):
             print(f"Message {msg_id} already processed, skipping.")
             return
 
-        order_data = parse_signal_message(cleaned_text)
+        order_data = parse_signal_message(cleaned_text, extract_linked_message_id(message))
         if not order_data:
-            print(f"Message {msg_id} ignored - not a direct BUY/SELL open signal")
+            print(f"Message {msg_id} ignored - no supported signal with a valid target")
             return
 
         order_data["msg_id"] = str(msg_id)
@@ -561,7 +600,7 @@ async def main():
 
     @client.on(events.NewMessage(chats=CHAT_ENTITY))
     async def handler(event):
-        msg_id = str(event.message.id)
+        msg_id = str(event.message.id)+MSG_ID_POSTFIX
         cleaned_text = sanitize_message_text(event.message.text or "")
         print(f"New message received: {msg_id}")
 
@@ -575,9 +614,9 @@ async def main():
             print(f"Message {msg_id} already processed, skipping.")
             return
 
-        order_data = parse_signal_message(cleaned_text)
+        order_data = parse_signal_message(cleaned_text, extract_linked_message_id(event.message))
         if not order_data:
-            print(f"Message {msg_id} ignored - not a direct BUY/SELL open signal")
+            print(f"Message {msg_id} ignored - no supported signal with a valid target")
             return
 
         order_data["msg_id"] = msg_id
